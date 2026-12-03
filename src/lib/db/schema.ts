@@ -1,4 +1,5 @@
-import { sqliteTable, text, integer } from 'drizzle-orm/sqlite-core';
+import { sqliteTable, text, integer, check } from 'drizzle-orm/sqlite-core';
+import { sql } from 'drizzle-orm';
 import type { InferSelectModel, InferInsertModel } from 'drizzle-orm';
 
 export const pastes = sqliteTable('pastes', {
@@ -16,6 +17,11 @@ export const pastes = sqliteTable('pastes', {
 
 export type Paste = InferSelectModel<typeof pastes>;
 export type NewPaste = InferInsertModel<typeof pastes>;
+
+export const textStorageUsage = sqliteTable('text_storage_usage', {
+  id: integer('id').primaryKey(),
+  usedBytes: integer('used_bytes').notNull(),
+}, (table) => [check('text_storage_usage_singleton', sql`${table.id} = 1`)]);
 
 export const passwordAttempts = sqliteTable('password_attempts', {
   id: text('id').primaryKey(),
@@ -43,3 +49,8 @@ export const fileShares = sqliteTable('file_shares', {
 });
 
 export type FileShare = InferSelectModel<typeof fileShares>;
+
+export const adminSessionRevocations = sqliteTable('admin_session_revocations', {
+  jti: text('jti').primaryKey(),
+  expiresAt: integer('expires_at', { mode: 'timestamp' }).notNull(),
+});

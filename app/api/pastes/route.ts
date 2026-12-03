@@ -1,26 +1,27 @@
 import { NextRequest, NextResponse } from 'next/server';
 import bcrypt from 'bcryptjs';
-import { db } from '@/lib/db';
-import { pastes } from '@/lib/db/schema';
+import { createPaste } from '@/lib/paste-storage';
 import { encrypt } from '@/lib/crypto';
 import { generateId } from '@/lib/nanoid';
-import { success, error, VALIDATION_ERROR, RATE_LIMITED, INTERNAL_ERROR } from '@/lib/api-response';
+import { ApiError, success, error, VALIDATION_ERROR, RATE_LIMITED, INTERNAL_ERROR } from '@/lib/api-response';
 import { defaultRateLimiter } from '@/lib/rate-limit';
 import { MAX_CONTENT_LENGTH, VALID_EXPIRES, getPasswordError } from '@/lib/paste-rules';
 import { normalizeLanguage } from '@/lib/languages';
 import { getClientIp, getPublicOrigin } from '@/lib/request-client';
 import { createManagementToken } from '@/lib/share-management';
+import { readBoundedJson, MAX_CREATE_BODY_BYTES, fileErrorResponse, cancelRequestBody } from '@/lib/file-http';
 
 export async function POST(request: NextRequest) {
   if (!defaultRateLimiter.consume(getClientIp(request)).allowed) {
+    cancelRequestBody(request);
     return NextResponse.json(error(RATE_LIMITED, '创建请求过多，请稍后重试'), { status: 429 });
   }
 
   let body: unknown;
   try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json(error(VALIDATION_ERROR, '请求不是有效的 JSON'), { status: 400 });
+    body = await readBoundedJson(request, MAX_CREATE_BODY_BYTES);
+  } catch (cause) {
+    return fileErrorResponse(cause, 'Read create request');
   }
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
     return NextResponse.json(error(VALIDATION_ERROR, '请求内容必须是对象'), { status: 400 });
@@ -60,12 +61,15 @@ export async function POST(request: NextRequest) {
     const { token, tokenHash } = createManagementToken();
     const url = new URL(id, `${getPublicOrigin(request)}/`).href;
     const managementUrl = new URL(`/manage/text/${id}#${token}`, getPublicOrigin(request)).href;
-    db.insert(pastes).values({ id, content: encrypted, language: lang, passwordHash, expiresAt,
+    await createPaste({ id, content: encrypted, language: lang, passwordHash, expiresAt,
       managementTokenHash: tokenHash,
       burnCount: typeof burnAfterRead === 'number' ? burnAfterRead : null,
-      createdAt: new Date(), iv, encrypted: true }).run();
+      createdAt: new Date(), iv, encrypted: true });
     return NextResponse.json(success({ id, url, managementUrl, expiresAt: expiresAt?.toISOString() ?? null }), { status: 201, headers: { 'Cache-Control': 'no-store' } });
   } catch (err) {
+    if (err instanceof ApiError && err.code === 'INSUFFICIENT_STORAGE') {
+      return NextResponse.json(error(err.code, err.message), { status: 507 });
+    }
     console.error('Create paste failed:', err);
     return NextResponse.json(error(INTERNAL_ERROR, '创建失败，请稍后重试'), { status: 500 });
   }

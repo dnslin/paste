@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start",
+    "start": "node scripts/startup.mjs node node_modules/next/dist/bin/next start",
     "lint": "eslint",
     "test": "vitest run",
     "test:docker": "sh scripts/verify-docker.sh",

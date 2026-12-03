@@ -5,7 +5,8 @@ import { createRateLimiter } from '@/lib/rate-limit';
 import { MAX_UPLOAD_BYTES } from '@/lib/file-rules';
 import { createFileShare } from '@/lib/file-share';
 import { reserveFileUpload } from '@/lib/file-storage';
-import { readBoundedBody, fileErrorResponse } from '@/lib/file-http';
+import { reserveFileTransfer } from '@/lib/file-transfer';
+import { readBoundedBody, fileErrorResponse, cancelRequestBody } from '@/lib/file-http';
 import { createManagementToken } from '@/lib/share-management';
 
 export const runtime = 'nodejs';
@@ -14,8 +15,9 @@ const uploads = createRateLimiter({ maxTokens: 3, refillRate: 3, refillInterval:
 export async function POST(request: NextRequest) {
   let release: (() => void) | undefined;
   try {
-    if (!uploads.consume(getClientIp(request)).allowed) throw new ApiError(RATE_LIMITED, '上传请求过多，请稍后重试');
-    release = await reserveFileUpload();
+    const ip = getClientIp(request);
+    if (!uploads.consume(ip).allowed) throw new ApiError(RATE_LIMITED, '上传请求过多，请稍后重试');
+    release = await reserveFileTransfer(ip, 'upload', reserveFileUpload);
     const bytes = await readBoundedBody(request, MAX_UPLOAD_BYTES);
     let form: FormData;
     try { form = await new Request(request.url, { method: 'POST', headers: request.headers, body: new Uint8Array(bytes) }).formData(); }
@@ -37,6 +39,6 @@ export async function POST(request: NextRequest) {
       downloadLimit: limit === null || limit === 'off' ? null : Number(limit), managementTokenHash: tokenHash, signal: request.signal });
     return NextResponse.json(success({ ...created, url: new URL(`/f/${created.id}`, getPublicOrigin(request)).href,
       managementUrl: new URL(`/manage/file/${created.id}#${token}`, getPublicOrigin(request)).href }), { status: 201, headers: { 'Cache-Control': 'no-store' } });
-  } catch (cause) { return fileErrorResponse(cause, 'Create file share'); }
+  } catch (cause) { cancelRequestBody(request); return fileErrorResponse(cause, 'Create file share'); }
   finally { release?.(); }
 }

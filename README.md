@@ -92,8 +92,14 @@ pnpm dev
 | `NEXT_PUBLIC_BASE_URL` | 公网部署填写完整来源，如 `https://paste.447654.xyz` | 可选，用于生成分享链接 |
 | `TRUST_PROXY` | 仅在可信代理覆盖 `X-Real-IP` 且应用端口私有时启用 | 默认 `false` |
 | `FILE_STORAGE_DIR` | 默认 `/app/data/files` | 默认 `data/files` |
+| `TEXT_STORAGE_MAX_BYTES` | 文本正文总预算，默认 268435456（256 MiB） | 同左 |
+| `FILE_STORAGE_MAX_FILES` | 文件目录条目上限，默认 4096 | 同左 |
 
-仓库默认 Compose 只向容器传入 `ADMIN_PASSWORD`、`TRUST_PROXY` 和 `NEXT_PUBLIC_BASE_URL`。其他 Docker 环境变量需要在 Compose 的 `environment` 中明确配置；仅写入宿主机 `.env` 不会自动传入容器。Docker 入口脚本始终以持久卷中的 `.secrets` 为密钥来源。
+默认 Compose 传入管理员密码、代理配置、公开来源和上述两项配额。其他变量需在 Compose 的 `environment` 中显式声明。Docker 从持久卷中的 `.secrets` 加载密钥。使用 `ADMIN_PASSWORD` 时，每次容器重启后管理员需重新登录。
+
+独立 Node 生产部署先运行 `pnpm db:migrate` 和 `pnpm build`，再运行 `pnpm start`。启动会按 Next.js 的生产环境规则读取 `.env*`，并在监听端口前校验 `ADMIN_PASSWORD_HASH`、`SESSION_SECRET` 和 `ENCRYPTION_KEY`。生产启动不会自动生成独立 Node 的密钥或代替手动迁移，构建不需要生产凭据。管理员密码不能使用历史示例 `your-admin-password` 或 `your-password`。
+
+单独部署 standalone 包时，把 `scripts/startup.mjs`、`src/lib/runtime-credentials.mjs` 及其 Node 依赖一起部署，在包目录执行 `node scripts/startup.mjs node server.js`。直接运行 `node server.js` 仍会校验生产凭据，但 Next.js 可能先绑定端口，再执行该校验。
 
 ## 数据与安全边界
 
@@ -120,7 +126,7 @@ pnpm dev
 | `pnpm lint` | ESLint 检查 |
 | `pnpm exec tsc --noEmit` | TypeScript 类型检查 |
 | `pnpm build` | 生成 standalone 生产构建 |
-| `pnpm start` | 通过 Next.js 启动生产构建 |
+| `pnpm start` | 校验生产凭据后通过 Next.js 启动，数据库需先手动迁移 |
 
 ```text
 app/                       页面与 API 路由

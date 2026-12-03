@@ -1,12 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import { mkdir, readdir, stat, statfs, open, rename, unlink } from 'node:fs/promises';
+import { mkdir, opendir, stat, open, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { encryptBytes, decryptBytes } from '@/lib/crypto';
 import { ApiError, RATE_LIMITED } from '@/lib/api-response';
 import { MAX_FILE_BYTES } from '@/lib/file-rules';
+import { getDatabaseDirectory, insufficientStorage, reserveDiskSpace, SQLITE_WRITE_OVERHEAD_BYTES, storageLimit } from '@/lib/storage-quota';
 
 const STORAGE_LIMIT = 1024 * 1024 * 1024;
-const DISK_RESERVE = 100 * 1024 * 1024;
+const FILE_COUNT_LIMIT = 4096;
+const UPLOAD_SCAN_LIMIT = 8192;
 const ENCRYPTED_MAX = MAX_FILE_BYTES + 28;
 const keyPattern = /^[a-f0-9]{48}\.(bin|tmp)$/;
 const globalResources = globalThis as unknown as { fileResources?: { uploads: number; downloads: number; reserved: number; activeKeys: Set<string>; orphanRetries?: Map<string, Set<string>> } };
@@ -25,34 +27,60 @@ function storagePath(key: string): string {
 
 async function ensureDirectory() { await mkdir(getFileStorageDirectory(), { recursive: true, mode: 0o700 }); }
 
+async function scanStorage(limits?: { bytes: number; files: number }) {
+  const directory = getFileStorageDirectory();
+  let usedBytes = 0;
+  let usedFiles = 0;
+  let entries = 0;
+  for await (const entry of await opendir(directory)) {
+    entries++;
+    usedFiles++;
+    // Every directory entry occupies an inode, including temporary files and orphans.
+    if (limits && (entries >= UPLOAD_SCAN_LIMIT || usedFiles > limits.files)) throw insufficientStorage();
+    if (!entry.isFile()) continue;
+    try { usedBytes += (await stat(path.join(directory, entry.name))).size; }
+    catch (error) { if (isMissing(error)) { usedFiles--; continue; } throw error; }
+    if (limits && usedBytes > limits.bytes) throw insufficientStorage();
+  }
+  return { usedBytes, usedFiles };
+}
+
 export async function getFileStorageUsage() {
   await ensureDirectory();
-  const entries = await readdir(getFileStorageDirectory(), { withFileTypes: true });
-  const sizes = await Promise.all(entries.filter((entry) => entry.isFile()).map(async (entry) => {
-    try { return (await stat(path.join(getFileStorageDirectory(), entry.name))).size; }
-    catch (error) { if (isMissing(error)) return 0; throw error; }
-  }));
-  return { usedBytes: sizes.reduce((sum, size) => sum + size, 0), reservedBytes: resources.reserved, limitBytes: STORAGE_LIMIT };
+  return { ...await scanStorage(), reservedBytes: resources.reserved, limitBytes: STORAGE_LIMIT,
+    reservedFiles: resources.uploads, limitFiles: storageLimit('FILE_STORAGE_MAX_FILES', FILE_COUNT_LIMIT) };
 }
 
 export async function reserveFileUpload(): Promise<() => void> {
   if (resources.uploads >= 2) throw new ApiError(RATE_LIMITED, '上传繁忙，请稍后重试');
   resources.uploads++;
   resources.reserved += ENCRYPTED_MAX;
+  const diskReleases: Array<() => void> = [];
   let released = false;
   const release = () => {
     if (released) return;
     released = true;
     resources.uploads--;
     resources.reserved -= ENCRYPTED_MAX;
+    for (const release of diskReleases) release();
   };
   const reservedAtStart = resources.reserved;
+  const filesAtStart = resources.uploads;
   try {
-    const [usage, disk] = await Promise.all([getFileStorageUsage(), ensureDirectory().then(() => statfs(getFileStorageDirectory()))]);
-    // An earlier upload can finish and release while this disk snapshot is pending.
-    if (usage.usedBytes + reservedAtStart > STORAGE_LIMIT || disk.bavail * disk.bsize < DISK_RESERVE + reservedAtStart) {
-      throw new ApiError('INSUFFICIENT_STORAGE', '文件存储空间不足，请稍后重试');
-    }
+    const fileLimit = storageLimit('FILE_STORAGE_MAX_FILES', FILE_COUNT_LIMIT);
+    if (filesAtStart > fileLimit) throw insufficientStorage();
+    const databaseDirectory = getDatabaseDirectory();
+    await Promise.all([ensureDirectory(), mkdir(databaseDirectory, { recursive: true })]);
+    const [scan, fileDisk, databaseDisk] = await Promise.allSettled([
+      scanStorage({ bytes: STORAGE_LIMIT - reservedAtStart, files: fileLimit - filesAtStart }),
+      reserveDiskSpace(getFileStorageDirectory(), ENCRYPTED_MAX, 1),
+      reserveDiskSpace(databaseDirectory, SQLITE_WRITE_OVERHEAD_BYTES, 2),
+    ]);
+    if (fileDisk.status === 'fulfilled') diskReleases.push(fileDisk.value);
+    if (databaseDisk.status === 'fulfilled') diskReleases.push(databaseDisk.value);
+    if (scan.status === 'rejected') throw scan.reason;
+    if (fileDisk.status === 'rejected') throw fileDisk.reason;
+    if (databaseDisk.status === 'rejected') throw databaseDisk.reason;
     return release;
   } catch (error) { release(); throw error; }
 }
@@ -117,7 +145,7 @@ export async function readStoredFile(key: string, expectedSize: number): Promise
 export async function removeOrphanFiles(referencedKeys: Set<string>): Promise<{ removed: number; failed: number }> {
   await ensureDirectory();
   const result = { removed: 0, failed: 0 };
-  for (const entry of await readdir(getFileStorageDirectory(), { withFileTypes: true })) {
+  for await (const entry of await opendir(getFileStorageDirectory())) {
     if (!entry.isFile() || !keyPattern.test(entry.name) || referencedKeys.has(entry.name) || resources.activeKeys.has(entry.name)) continue;
     try { await removeStoredFile(entry.name); result.removed++; }
     catch (error) {

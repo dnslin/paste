@@ -1,8 +1,8 @@
 import bcrypt from 'bcryptjs';
 import { eq } from 'drizzle-orm';
 import { db } from '@/lib/db';
-import { passwordAttempts, type PasswordAttempt } from '@/lib/db/schema';
-import { ApiError, RATE_LIMITED, VALIDATION_ERROR } from '@/lib/api-response';
+import { pastes, fileShares, passwordAttempts, type PasswordAttempt } from '@/lib/db/schema';
+import { ApiError, NOT_FOUND, RATE_LIMITED, VALIDATION_ERROR } from '@/lib/api-response';
 import { createRateLimiter } from '@/lib/rate-limit';
 
 type ShareKind = 'text' | 'file';
@@ -25,6 +25,21 @@ export async function verifySharePassword(kind: ShareKind, id: string, passwordH
   }
   if (!await bcrypt.compare(password, passwordHash)) {
     const remaining = db.transaction((tx) => {
+      const now = new Date();
+      if (kind === 'text') {
+        const parent = tx.select({ expiresAt: pastes.expiresAt, burnCount: pastes.burnCount })
+          .from(pastes).where(eq(pastes.id, id)).get();
+        if (!parent) throw new ApiError(NOT_FOUND, '内容不存在');
+        if (parent.expiresAt && parent.expiresAt <= now) throw new ApiError(NOT_FOUND, '内容已过期');
+        if (parent.burnCount !== null && parent.burnCount <= 0) throw new ApiError(NOT_FOUND, '查看次数已用完');
+      } else {
+        const parent = tx.select({ status: fileShares.status, expiresAt: fileShares.expiresAt, downloadsRemaining: fileShares.downloadsRemaining })
+          .from(fileShares).where(eq(fileShares.id, id)).get();
+        if (!parent) throw new ApiError(NOT_FOUND, '文件分享不存在');
+        if (parent.status !== 'active') throw new ApiError(NOT_FOUND, '分享已删除');
+        if (parent.expiresAt <= now) throw new ApiError('FILE_EXPIRED', '分享已过期');
+        if (parent.downloadsRemaining !== null && parent.downloadsRemaining <= 0) throw new ApiError('FILE_EXHAUSTED', '下载次数已用完');
+      }
       const current = tx.select().from(passwordAttempts).where(eq(passwordAttempts.id, attemptId)).get();
       requireUnlocked(current);
       const lockExpired = current?.lockedUntil && current.lockedUntil <= new Date();

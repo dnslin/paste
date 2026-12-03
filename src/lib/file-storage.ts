@@ -71,16 +71,19 @@ export async function reserveFileUpload(): Promise<() => void> {
     if (filesAtStart > fileLimit) throw insufficientStorage();
     const databaseDirectory = getDatabaseDirectory();
     await Promise.all([ensureDirectory(), mkdir(databaseDirectory, { recursive: true })]);
-    const [scan, fileDisk, databaseDisk] = await Promise.allSettled([
+    const fileDirectory = getFileStorageDirectory();
+    const [fileVolume, databaseVolume] = await Promise.all([stat(fileDirectory), stat(databaseDirectory)]);
+    // Reserve all of an upload's writes together when both directories share a device.
+    const diskReservations = fileVolume.dev === databaseVolume.dev
+      ? [reserveDiskSpace(fileDirectory, ENCRYPTED_MAX + SQLITE_WRITE_OVERHEAD_BYTES, 3)]
+      : [reserveDiskSpace(fileDirectory, ENCRYPTED_MAX, 1), reserveDiskSpace(databaseDirectory, SQLITE_WRITE_OVERHEAD_BYTES, 2)];
+    const [scan, ...disks] = await Promise.allSettled([
       scanStorage({ bytes: STORAGE_LIMIT - reservedAtStart, files: fileLimit - filesAtStart }),
-      reserveDiskSpace(getFileStorageDirectory(), ENCRYPTED_MAX, 1),
-      reserveDiskSpace(databaseDirectory, SQLITE_WRITE_OVERHEAD_BYTES, 2),
+      ...diskReservations,
     ]);
-    if (fileDisk.status === 'fulfilled') diskReleases.push(fileDisk.value);
-    if (databaseDisk.status === 'fulfilled') diskReleases.push(databaseDisk.value);
+    for (const disk of disks) if (disk.status === 'fulfilled') diskReleases.push(disk.value);
     if (scan.status === 'rejected') throw scan.reason;
-    if (fileDisk.status === 'rejected') throw fileDisk.reason;
-    if (databaseDisk.status === 'rejected') throw databaseDisk.reason;
+    for (const disk of disks) if (disk.status === 'rejected') throw disk.reason;
     return release;
   } catch (error) { release(); throw error; }
 }

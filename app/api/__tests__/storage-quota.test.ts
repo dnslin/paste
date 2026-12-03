@@ -98,20 +98,27 @@ describe('text storage admission', () => {
     expect((await create(request())).status).toBe(201);
   });
 
-  it('shares physical capacity between overlapping text creates and file uploads on one volume', async () => {
+  it.each(['text', 'file'])('admits the %s request first when text and file uploads overlap on one volume', async (first) => {
     const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
     const disk = await fs.statfs(directory);
     vi.mocked(stat).mockImplementation(async (path) => ({ ...await fs.stat(path), dev: 1 }));
     let reads = 0;
+    let started = () => {};
+    const firstSnapshot = new Promise<void>((resolve) => { started = resolve; });
     let unblock = () => {};
     const snapshots = new Promise<void>((resolve) => { unblock = resolve; });
     vi.mocked(statfs).mockImplementation(async () => {
-      if (++reads === 3) unblock();
+      if (++reads === 1) started();
+      if (reads === 2) unblock();
       await snapshots;
       return { ...disk, bsize: 1, bavail: DISK_RESERVE_BYTES + MAX_FILE_BYTES + 28 + SQLITE_WRITE_OVERHEAD_BYTES };
     });
-    const responses = await Promise.all([create(request()), upload(fileRequest())]);
-    expect(responses.map((response) => response.status).sort()).toEqual([201, 507]);
+    const firstResponse = first === 'text' ? create(request()) : upload(fileRequest());
+    await firstSnapshot;
+    const secondResponse = first === 'text' ? upload(fileRequest()) : create(request());
+    const responses = await Promise.all([firstResponse, secondResponse]);
+    expect(responses.map((response) => response.status)).toEqual([201, 507]);
+    expect(statfs).toHaveBeenCalledTimes(2);
     expect(db.select().from(pastes).all().length + db.select().from(fileShares).all().length).toBe(1);
     expect(await getFileStorageUsage()).toMatchObject({ reservedFiles: 0, reservedBytes: 0 });
     vi.mocked(stat).mockReset();
@@ -215,6 +222,24 @@ describe('file count and filesystem admission', () => {
       other = await reserveDiskSpace('other', 40, 1);
     } finally { first(); first(); other?.(); }
     const again = await reserveDiskSpace('first', 40, 1); again();
+  });
+
+  it.each(['file', 'database'])('releases both distinct-device reservations when the %s device is full', async (full) => {
+    const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    const disk = await fs.statfs(directory);
+    vi.mocked(stat).mockImplementation(async (path) => ({ ...await fs.stat(path), dev: path === directory ? 1 : 2 }));
+    vi.mocked(statfs).mockImplementation(async (path) => {
+      const file = path === directory;
+      const fullDevice = file === (full === 'file');
+      return { ...disk, bsize: 1, bavail: DISK_RESERVE_BYTES + (fullDevice ? 0 : file ? MAX_FILE_BYTES + 28 : SQLITE_WRITE_OVERHEAD_BYTES) };
+    });
+    await expect(reserveFileUpload()).rejects.toMatchObject({ code: 'INSUFFICIENT_STORAGE' });
+    expect(statfs).toHaveBeenCalledTimes(2);
+    expect(await getFileStorageUsage()).toMatchObject({ reservedFiles: 0, reservedBytes: 0 });
+    vi.mocked(statfs).mockImplementation(async (path) => ({ ...disk, bsize: 1,
+      bavail: DISK_RESERVE_BYTES + (path === directory ? MAX_FILE_BYTES + 28 : SQLITE_WRITE_OVERHEAD_BYTES) }));
+    const release = await reserveFileUpload(); release(); release();
+    const again = await reserveFileUpload(); again();
   });
 
   it('checks reported inode exhaustion and skips unavailable inode reporting', async () => {

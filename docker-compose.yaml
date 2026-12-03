@@ -8,9 +8,11 @@ services:
     expose:
       - "3000"
     environment:
-      - ADMIN_PASSWORD=${ADMIN_PASSWORD}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:?Set a private ADMIN_PASSWORD in .env}
       - TRUST_PROXY=true
       - NEXT_PUBLIC_BASE_URL=${NEXT_PUBLIC_BASE_URL:-}
+      - TEXT_STORAGE_MAX_BYTES=${TEXT_STORAGE_MAX_BYTES:-268435456}
+      - FILE_STORAGE_MAX_FILES=${FILE_STORAGE_MAX_FILES:-4096}
     volumes:
       - paste_data:/app/data
     healthcheck:

@@ -77,6 +77,10 @@ volumes:
 
 仓库根目录的 `docker-compose.yaml` 使用 Nginx 入口，适合从源码快速启动。mpn-hk 由宿主机 Caddy 直接代理应用，不启动该 Nginx 服务，也不把应用绑定到 `0.0.0.0:3000`。
 
+首次升级前，在测试卷上核对存量与配额。`TEXT_STORAGE_MAX_BYTES` 默认为 268435456（256 MiB），按入库正文字节计数，包含过期文本。`FILE_STORAGE_MAX_FILES` 默认为 4096，临时文件与孤立文件同样占用名额。一次上传最多扫描 8192 个目录项。附件仍有 1 GiB 总字节限制。应用为写入涉及的卷各留 100 MiB 可用空间。同卷上的文本与附件共享在途预留。达到上限时新增请求返回 507，历史分享仍可读取或撤销。
+
+Docker 使用明文 `ADMIN_PASSWORD` 时，每次启动都会生成新的 bcrypt 哈希，管理员需要重新登录。稳定配置的独立 Node 实例会在密码哈希或 `SESSION_SECRET` 改变时使旧会话失效。
+
 ### Caddy 站点配置
 
 `/etc/caddy/Caddyfile` 中的 Paste 站点如下，其他项目的站点段保持原样：
@@ -107,20 +111,32 @@ curl --fail --head https://paste.447654.xyz
 
 正常更新 Paste 镜像无需重载 Caddy。不要用 `-k` 忽略证书错误来判断上线成功。
 
-### 首次初始化的权限处理
+### 配置管理员凭据
 
-已部署的旧镜像 `paste:972e49f` 在空数据卷上首次启动时，root 执行迁移会创建归 root 所有的数据库；应用随后以 `nextjs` 用户运行，写入可能报 `SQLITE_READONLY`。首页健康检查不能发现此问题。线上既有卷原本归 `nextjs` 所有，不受这次冷启动问题影响。
+首次部署前设置私有的 `ADMIN_PASSWORD`。`.env.example` 不再提供可用密码，Compose 会拒绝空值。密码不能是历史公开示例 `your-admin-password` 或 `your-password`，不能是纯空白，最多为 72 个 UTF-8 字节。直接运行镜像时也可以提供 `ADMIN_PASSWORD_HASH`，入口会校验 bcrypt 格式，并拒绝这两个公开密码对应的哈希。
 
-仓库入口脚本已改为使用 `nextjs` 执行迁移，从当前源码构建的新镜像无需手工调整。本轮没有更新线上镜像。如果要在空卷上重新运行旧镜像，可在首次启动后修复归属并重启，使应用重新打开数据库：
+Docker 从数据卷的 `.secrets` 加载 `ENCRYPTION_KEY` 和 `SESSION_SECRET`。不要用环境变量覆盖已有卷的密钥。独立 Node 生产部署需要配置 `ADMIN_PASSWORD_HASH`、`SESSION_SECRET` 和 64 位十六进制的 `ENCRYPTION_KEY`。会话密钥至少为 32 个 UTF-8 字节，推荐使用 `openssl rand -base64 32` 生成。示例值和开发回退值都会使生产启动失败。
 
-```bash
-cd /root/paste
-docker exec --user 0 paste chown -R nextjs:nodejs /app/data
-docker compose restart paste
-docker compose up --detach --no-build --wait --wait-timeout 120 paste
+`pnpm start` 和 Docker 入口共用启动校验，均在启动应用、监听端口前拒绝无效凭据。`pnpm start` 按 Next.js 的生产环境规则读取 `.env*`，仍需先执行 `pnpm db:migrate`。只有 Docker 入口派生管理员密码哈希、加载卷密钥并自动迁移。`pnpm build` 不需要生产凭据。单独部署 standalone 包时，连同 `scripts/startup.mjs`、`src/lib/runtime-credentials.mjs` 及其 Node 依赖一起部署，在包目录执行 `node scripts/startup.mjs node server.js`。直接执行 `node server.js` 的凭据校验由 Next.js instrumentation 执行，可能晚于端口绑定。
+
+若实例曾使用公开示例密码，更换管理员密码。若实例曾使用公开示例会话密钥，停写并备份完整卷，再更换 `.secrets` 的 `SESSION_SECRET` 字段。独立 Node 部署更换运行环境中的同名变量。**保留 `ENCRYPTION_KEY` 的原始字节**，历史文本和文件依赖这个密钥。完成轮换后重新创建容器，旧后台会话失效。
+
+### 卷权限与旧版升级
+
+入口以 root 修复 `/app/data`、单链接的 `.secrets`、`paste.db`、`paste.db-wal`、`paste.db-shm` 和 `files` 目录本身的权限，然后降权为 UID 1001 的 `nextjs`。root 不修改硬链接密钥的属主或权限。密钥读取、首次生成的恢复、密码派生、迁移和服务启动均在降权后执行。启动代码由 root 所有，应用仅能写入数据卷和 `.next/cache`。
+
+旧版首次生成的 `.secrets` 可以是 root 所有且权限为 0600。新入口会修复该文件的归属，并保留原内容。入口不递归更改 `files` 内部文件的权限。正常旧版附件由 UID 1001 写入；从外部备份恢复了不同属主的附件时，保持服务停止，在恢复副本中核对文件及属主后再修复，不要在运行中的卷上递归执行 `chown`。
+
+`.secrets` 必须为普通文件，且只包含下面两个字段，各出现一次。值按第一个等号拆分，因此旧版 Base64 末尾的等号会被保留。
+
+```text
+ENCRYPTION_KEY=<原有的 64 位十六进制 AES 密钥>
+SESSION_SECRET=<至少 32 个 UTF-8 字节的私有会话密钥>
 ```
 
-以上命令仅用于旧镜像，不是新版本的常规部署步骤。
+入口拒绝符号链接、重复或未知字段及无效格式，不会把文件作为 shell 执行。只有空数据卷可以自动创建新的 0600 密钥文件。首次生成先写入应用所有、权限为 0700 的 `.secrets-pending/`，再原子发布且不覆盖已存在的 `.secrets`。中断后留下的候选文件不会阻止空卷重试，也不会被另一个生成者删除。若发布后尚未移除候选链接就中断，降权后的启动会核对 inode 并移除该链接。其他硬链接会使启动失败。
+
+有历史数据库或附件而密钥缺失、损坏时，启动会停止，即使 `.secrets-pending/` 中存在候选文件。先恢复匹配的完整备份，不能删除 `.secrets` 后重试生成。
 
 ## 后续更新
 
@@ -163,11 +179,20 @@ docker image inspect "paste:$PASTE_RELEASE" \
 
 构建失败时原服务仍在运行，先修复构建问题。镜像使用锁文件和固定 pnpm 版本；不要在运行容器中临时安装依赖。
 
-切换前，对新镜像运行空卷回归检查。脚本不开放宿主机端口，不使用生产卷，会验证实际文本与文件读写、数据库归属及重启持久化，并清理自建资源：
+切换前，对新镜像运行临时卷回归检查。脚本不开放宿主机端口，不使用生产卷，会验证文本与文件读写、密钥字节、剩余次数、旧版 root 属主修复和重启持久化，并清理自建资源。脚本还会检查公开示例密码及无效哈希不能启动应用：
 
 ```bash
 sh "/root/paste/releases/$PASTE_RELEASE/scripts/verify-docker.sh" "paste:$PASTE_RELEASE"
 ```
+
+提供第二个参数时，脚本先用旧镜像创建带密码的文本和附件，再用候选镜像读取同一临时卷。旧镜像应使用与线上相同的版本，测试卷由脚本新建。
+
+```bash
+sh "/root/paste/releases/$PASTE_RELEASE/scripts/verify-docker.sh" \
+  "paste:$PASTE_RELEASE" "paste:<旧版本标签>"
+```
+
+旧版升级测试与空卷测试分别运行。Docker daemon 不可用时，`pnpm test -- scripts/__tests__/startup.test.ts` 可以验证解析、权限路径、密钥保留、错误配置和独立 Node 启动检查，但不能替代镜像升级验收。
 
 ### 3. 备份并切换
 

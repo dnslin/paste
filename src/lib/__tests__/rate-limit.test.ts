@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { RateLimiter, createRateLimiter } from '../rate-limit';
 
@@ -68,6 +69,33 @@ describe('RateLimiter', () => {
     vi.advanceTimersByTime(5000);
     const result = limiter.check('test-key');
     expect(result.remaining).toBe(10);
+  });
+
+  it('rejects new sources at capacity without resetting a restricted source', () => {
+    const limiter = new RateLimiter({ maxTokens: 2, refillRate: 1, refillInterval: 1000, maxBuckets: 2 });
+    limiter.consume('restricted');
+    limiter.consume('restricted');
+    limiter.consume('other');
+    for (let i = 0; i < 100; i++) expect(limiter.consume(`new-${i}`).allowed).toBe(false);
+    expect(limiter.consume('restricted')).toMatchObject({ allowed: false, remaining: 0 });
+    vi.advanceTimersByTime(1000);
+    expect(limiter.consume('new-after-idle').allowed).toBe(true);
+    expect(limiter.check('restricted').remaining).toBe(1);
+    expect(limiter.consume('restricted').remaining).toBe(0);
+    expect(limiter.consume('restricted').allowed).toBe(false);
+  });
+
+  it('reclaims idle full buckets in bounded batches without discarding exhausted buckets', () => {
+    const limiter = new RateLimiter({ maxTokens: 3, refillRate: 1, refillInterval: 1000, maxBuckets: 100 });
+    for (let i = 0; i < 100; i++) {
+      limiter.consume(`old-${i}`);
+      if (i % 2) { limiter.consume(`old-${i}`); limiter.consume(`old-${i}`); }
+    }
+    expect(limiter.consume('overflow').allowed).toBe(false);
+    vi.advanceTimersByTime(1000);
+    for (let i = 0; i < 50; i++) expect(limiter.consume(`replacement-${i}`).allowed).toBe(true);
+    for (let i = 1; i < 100; i += 2) expect(limiter.check(`old-${i}`).remaining).toBe(1);
+    expect(limiter.consume('still-full').allowed).toBe(false);
   });
 });
 

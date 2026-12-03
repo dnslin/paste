@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useMemo, useState } from 'react'
-import { highlightCode, plainCodeHtml } from '@/lib/highlight'
+import { highlightCode, plainCodeHtml, shouldUsePlainPreview } from '@/lib/highlight'
 import { cn } from '@/lib/utils'
 
 interface CodeDisplayProps {
@@ -12,6 +12,16 @@ interface CodeDisplayProps {
 }
 
 export function CodeDisplay({ code, language, wrap = false, delay = 0 }: CodeDisplayProps) {
+  if (shouldUsePlainPreview(code)) {
+    return <pre className={cn(
+      'overflow-x-auto px-3 font-mono text-sm leading-[1.7]',
+      wrap ? 'whitespace-pre-wrap break-words [overflow-wrap:anywhere]' : 'whitespace-pre',
+    )}><code>{code}</code></pre>
+  }
+  return <HighlightedCodeDisplay code={code} language={language} wrap={wrap} delay={delay} />
+}
+
+function HighlightedCodeDisplay({ code, language, wrap, delay }: Required<CodeDisplayProps>) {
   const [highlight, setHighlight] = useState<{ code: string; language: string; html: string } | null>(null)
   const plainHtml = useMemo(() => plainCodeHtml(code), [code])
   const html = highlight?.code === code && highlight.language === language ? highlight.html : plainHtml

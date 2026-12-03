@@ -27,8 +27,9 @@ function request(body: unknown, ip = client(), headers: Record<string, string> =
   return new NextRequest('http://localhost/api/files/id/download', { method: 'POST', body: JSON.stringify(body), signal,
     headers: { 'content-type': 'application/json', 'x-real-ip': ip, ...headers } });
 }
-function formRequest(form: FormData, ip = client()) {
-  return new NextRequest('http://localhost/api/files', { method: 'POST', body: form, headers: { 'x-real-ip': ip } });
+async function formRequest(form: FormData, ip = client()) {
+  const encoded = new NextRequest('http://localhost/api/files', { method: 'POST', body: form, headers: { 'x-real-ip': ip } });
+  return new NextRequest(encoded.url, { method: 'POST', headers: encoded.headers, body: await encoded.arrayBuffer() });
 }
 function form(bytes: Buffer | string = '文件内容', name = '交付 说明.md') {
   const data = new FormData();
@@ -55,7 +56,7 @@ afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTime
 describe('file creation and authenticated attachments', () => {
   it('creates encrypted bytes and downloads the original with safe Unicode attachment headers', async () => {
     const data = form(); data.set('downloadLimit', '3');
-    const created = await upload(formRequest(data));
+    const created = await upload(await formRequest(data));
     expect(created.status).toBe(201);
     const result = (await created.json()).data;
     expect(result).toMatchObject({ url: `https://paste.example/f/${result.id}`, downloadLimit: 3 });
@@ -78,12 +79,12 @@ describe('file creation and authenticated attachments', () => {
   });
 
   it('accepts a zero-byte selected text file and the exact 10 MiB boundary, rejects one extra byte', async () => {
-    const zero = await upload(formRequest(form('', 'empty.txt')));
+    const zero = await upload(await formRequest(form('', 'empty.txt')));
     expect(zero.status).toBe(201);
     const emptyResponse = await download(request({}), context((await zero.json()).data.id));
     expect((await consume(emptyResponse)).length).toBe(0);
-    expect((await upload(formRequest(form(Buffer.alloc(MAX_FILE_BYTES, 65), 'full.txt')))).status).toBe(201);
-    expect((await upload(formRequest(form(Buffer.alloc(MAX_FILE_BYTES + 1, 65), 'large.txt')))).status).toBe(413);
+    expect((await upload(await formRequest(form(Buffer.alloc(MAX_FILE_BYTES, 65), 'full.txt')))).status).toBe(201);
+    expect((await upload(await formRequest(form(Buffer.alloc(MAX_FILE_BYTES + 1, 65), 'large.txt')))).status).toBe(413);
   });
 
   it('hides protected file identity, locks after five failures, and resets after 15 minutes', async () => {
@@ -139,13 +140,13 @@ describe('file creation and authenticated attachments', () => {
 describe('request, capacity and concurrent resources', () => {
   it('checks allowed content and rejects duplicate, extra, missing and mismatched fields', async () => {
     const duplicate = form(); duplicate.append('file', new File(['x'], 'second.txt'));
-    expect((await upload(formRequest(duplicate))).status).toBe(400);
+    expect((await upload(await formRequest(duplicate))).status).toBe(400);
     const extra = form(); extra.set('extra', 'bad');
-    expect((await upload(formRequest(extra))).status).toBe(400);
-    expect((await upload(formRequest(new FormData()))).status).toBe(400);
-    expect((await upload(formRequest(form('pretend image', 'image.png')))).status).toBe(400);
-    expect((await upload(formRequest(form(Buffer.from([0, 255, 3]), 'binary.txt')))).status).toBe(400);
-    expect((await upload(formRequest(form('script', 'run.exe')))).status).toBe(400);
+    expect((await upload(await formRequest(extra))).status).toBe(400);
+    expect((await upload(await formRequest(new FormData()))).status).toBe(400);
+    expect((await upload(await formRequest(form('pretend image', 'image.png')))).status).toBe(400);
+    expect((await upload(await formRequest(form(Buffer.from([0, 255, 3]), 'binary.txt')))).status).toBe(400);
+    expect((await upload(await formRequest(form('script', 'run.exe')))).status).toBe(400);
     expect(await readdir(folder)).toHaveLength(0);
   });
 
@@ -162,31 +163,43 @@ describe('request, capacity and concurrent resources', () => {
     expect(cancelled).toBe(true);
     expect((await getFileStorageUsage()).reservedBytes).toBe(0);
     const excessiveField = form(); excessiveField.set('password', 'x'.repeat(MAX_UPLOAD_BYTES));
-    expect((await upload(formRequest(excessiveField))).status).toBe(413);
+    expect((await upload(await formRequest(excessiveField))).status).toBe(413);
   });
 
   it('times out stalled uploads after one 120-second deadline and releases their slots', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const registeredDeadlines = vi.spyOn(globalThis, 'setTimeout');
+    const controllers = [new AbortController(), new AbortController()];
     let reading = 0;
     let cancelled = 0;
-    function stalled() {
+    function stalled(signal: AbortSignal) {
       const stream = new ReadableStream<Uint8Array>({
         pull() { reading++; },
         cancel() { cancelled++; },
       });
-      return new NextRequest(new Request('http://localhost/api/files', { method: 'POST', body: stream, duplex: 'half',
+      return new NextRequest(new Request('http://localhost/api/files', { method: 'POST', body: stream, duplex: 'half', signal,
         headers: { 'content-type': 'multipart/form-data; boundary=x', 'x-real-ip': client() } } as RequestInit & { duplex: 'half' }));
     }
-    const first = upload(stalled()); const second = upload(stalled());
-    await vi.waitFor(() => expect(reading).toBeGreaterThanOrEqual(2));
-    expect((await upload(formRequest(form()))).status).toBe(429);
-    await vi.advanceTimersByTimeAsync(120000);
-    const results = await Promise.all([first, second]);
-    expect(results.map((response) => response.status)).toEqual([408, 408]);
-    expect((await results[0].json()).error.code).toBe('REQUEST_TIMEOUT');
-    expect(cancelled).toBe(2);
-    expect((await getFileStorageUsage()).reservedBytes).toBe(0);
-    expect((await upload(formRequest(form()))).status).toBe(201);
+    const pending = controllers.map((controller) => upload(stalled(controller.signal)));
+    try {
+      await vi.waitFor(() => {
+        expect(reading).toBeGreaterThanOrEqual(2);
+        expect(registeredDeadlines.mock.calls.filter(([, delay]) => delay === 120000)).toHaveLength(2);
+      });
+      expect((await upload(await formRequest(form()))).status).toBe(429);
+      await vi.advanceTimersByTimeAsync(120000);
+      const results = await Promise.all(pending);
+      expect(results.map((response) => response.status)).toEqual([408, 408]);
+      expect((await results[0].json()).error.code).toBe('REQUEST_TIMEOUT');
+      expect(cancelled).toBe(2);
+      expect((await getFileStorageUsage()).reservedBytes).toBe(0);
+      expect((await upload(await formRequest(form()))).status).toBe(201);
+    } finally {
+      for (const controller of controllers) controller.abort();
+      await Promise.allSettled(pending);
+      registeredDeadlines.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it('immediately interrupts a pending request read on abort and releases its upload reservation', async () => {
@@ -207,8 +220,8 @@ describe('request, capacity and concurrent resources', () => {
 
   it('limits direct-client uploads together and permits no fake forwarded identity', async () => {
     vi.stubEnv('TRUST_PROXY', 'false');
-    for (let i = 0; i < 3; i++) expect((await upload(formRequest(form(), `spoof-${i}`))).status).toBe(201);
-    expect((await upload(formRequest(form(), 'spoof-4'))).status).toBe(429);
+    for (let i = 0; i < 3; i++) expect((await upload(await formRequest(form(), `spoof-${i}`))).status).toBe(201);
+    expect((await upload(await formRequest(form(), 'spoof-4'))).status).toBe(429);
   });
 
   it('reserves upload space before body consumption, releases on failure, and includes disk occupants', async () => {
@@ -218,7 +231,7 @@ describe('request, capacity and concurrent resources', () => {
     expect((await getFileStorageUsage()).reservedBytes).toBe(0);
     const occupied = join(folder, 'occupied'); await writeFile(occupied, ''); await truncate(occupied, 1024 * 1024 * 1024);
     expect((await getFileStorageUsage()).usedBytes).toBe(1024 * 1024 * 1024);
-    expect((await upload(formRequest(form()))).status).toBe(507);
+    expect((await upload(await formRequest(form()))).status).toBe(507);
     expect((await getFileStorageUsage()).reservedBytes).toBe(0);
   });
 
@@ -230,7 +243,9 @@ describe('request, capacity and concurrent resources', () => {
     const originalFs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
     const oldOccupied = await originalFs.stat(occupied);
     vi.mocked(stat).mockClear();
-    vi.mocked(stat).mockResolvedValueOnce(oldOccupied);
+    vi.mocked(stat).mockImplementation(async (path, options) => path === occupied
+      ? oldOccupied
+      : originalFs.stat(path, options));
     let resumeDisk: () => void = () => {};
     const pausedDisk = new Promise<void>((resolve) => { resumeDisk = resolve; });
     let diskPending = false;
@@ -240,7 +255,7 @@ describe('request, capacity and concurrent resources', () => {
       return originalFs.statfs(path);
     });
     const pendingA = reserveFileUpload();
-    await vi.waitFor(() => { expect(diskPending).toBe(true); expect(stat).toHaveBeenCalled(); });
+    await vi.waitFor(() => { expect(diskPending).toBe(true); expect(stat).toHaveBeenCalledWith(occupied); });
     // B writes and releases after A already captured the old on-disk size.
     const fileB = await storeFile(Buffer.alloc(MAX_FILE_BYTES, 65)); fileB.finish(); releaseB();
     const rejected = expect(pendingA).rejects.toMatchObject({ code: 'INSUFFICIENT_STORAGE' });
@@ -271,7 +286,7 @@ describe('recoverable creation and physical cleanup', () => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     db.$client.exec("CREATE TRIGGER fail_file_create BEFORE INSERT ON file_shares BEGIN SELECT RAISE(ABORT, 'insert failure'); END;");
     try {
-      expect((await upload(formRequest(form()))).status).toBe(500);
+      expect((await upload(await formRequest(form()))).status).toBe(500);
       expect(await readdir(folder)).toHaveLength(0);
       expect(db.select().from(fileShares).all()).toHaveLength(0);
       expect((await getFileStorageUsage()).reservedBytes).toBe(0);
@@ -284,7 +299,7 @@ describe('recoverable creation and physical cleanup', () => {
     db.$client.exec("CREATE TRIGGER fail_file_create BEFORE INSERT ON file_shares BEGIN SELECT RAISE(ABORT, 'insert failure'); END;");
     vi.mocked(unlink).mockRejectedValueOnce(Object.assign(new Error('permission denied'), { code: 'EACCES' }));
     try {
-      expect((await upload(formRequest(form()))).status).toBe(500);
+      expect((await upload(await formRequest(form()))).status).toBe(500);
       expect(db.select().from(fileShares).all()).toHaveLength(0);
       expect(await readdir(folder)).toHaveLength(1);
     } finally { db.$client.exec('DROP TRIGGER fail_file_create'); }
@@ -296,7 +311,7 @@ describe('recoverable creation and physical cleanup', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.mocked(rename).mockRejectedValueOnce(Object.assign(new Error('rename failed'), { code: 'EIO' }));
     vi.mocked(unlink).mockRejectedValueOnce(Object.assign(new Error('permission denied'), { code: 'EACCES' }));
-    expect((await upload(formRequest(form()))).status).toBe(500);
+    expect((await upload(await formRequest(form()))).status).toBe(500);
     expect(db.select().from(fileShares).all()).toHaveLength(0);
     expect((await readdir(folder))[0]).toMatch(/\.tmp$/);
     expect(await cleanupFileShares()).toMatchObject({ orphansRemoved: 1, orphansFailed: 0 });

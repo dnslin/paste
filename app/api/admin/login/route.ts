@@ -5,18 +5,20 @@ import { createRateLimiter } from '@/lib/rate-limit';
 import { getClientIp } from '@/lib/request-client';
 import { getPasswordError } from '@/lib/paste-rules';
 import { success, error, UNAUTHORIZED, INTERNAL_ERROR, VALIDATION_ERROR, RATE_LIMITED } from '@/lib/api-response';
+import { readBoundedJson, fileErrorResponse, cancelRequestBody } from '@/lib/file-http';
 
 const loginRateLimiter = createRateLimiter({ maxTokens: 5, refillRate: 5, refillInterval: 60000 });
 
 export async function POST(request: NextRequest) {
   if (!loginRateLimiter.consume(getClientIp(request)).allowed) {
+    cancelRequestBody(request);
     return NextResponse.json(error(RATE_LIMITED, '登录请求过多，请在一分钟后重试'), { status: 429 });
   }
   let body: unknown;
   try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json(error(VALIDATION_ERROR, '请求不是有效的 JSON'), { status: 400 });
+    body = await readBoundedJson(request);
+  } catch (cause) {
+    return fileErrorResponse(cause, 'Read login request');
   }
   if (typeof body !== 'object' || body === null || Array.isArray(body) ||
     !('password' in body) || typeof body.password !== 'string' || !body.password || getPasswordError(body.password)) {

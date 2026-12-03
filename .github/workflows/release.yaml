@@ -22,33 +22,60 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Get previous tag
-        id: prev_tag
-        run: |
-          PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
-          echo "tag=${PREV_TAG}" >> $GITHUB_OUTPUT
-
       - name: Generate changelog
-        id: changelog
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
         run: |
-          CURRENT_TAG=${GITHUB_REF#refs/tags/}
-          PREV_TAG="${{ steps.prev_tag.outputs.tag }}"
-          
-          if [ -z "$PREV_TAG" ]; then
-            CHANGELOG=$(git log --pretty=format:"- %s (%h)" $CURRENT_TAG)
-          else
-            CHANGELOG=$(git log --pretty=format:"- %s (%h)" ${PREV_TAG}..${CURRENT_TAG})
+          set -euo pipefail
+          version_pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+          [[ "$RELEASE_TAG" =~ $version_pattern ]]
+          current=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
+          previous=$(git describe --tags --abbrev=0 "$current^" 2>/dev/null || true)
+          range="$current"
+          if [[ -n "$previous" ]]; then
+            previous_commit=$(git rev-parse --verify "refs/tags/$previous^{commit}")
+            range="$previous_commit..$current"
           fi
-          
-          echo "changelog<<EOF" >> $GITHUB_OUTPUT
-          echo "$CHANGELOG" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          {
+            echo "## What's Changed"
+            git log --pretty=format:'- %s (%h)' "$range" --
+            echo
+            echo
+            echo "## Docker Image"
+            echo '```bash'
+            echo "docker pull $REGISTRY/$IMAGE_NAME:$RELEASE_TAG"
+            echo '```'
+          } > "$RUNNER_TEMP/paste-release.md"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Verify tests
+        run: |
+          npm install --global pnpm@11.19.0
+          pnpm install --frozen-lockfile
+          pnpm test
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+
+      - name: Build candidate image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: paste:verify
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify candidate image
+        run: sh scripts/verify-docker.sh paste:verify
 
       - name: Login to Container Registry
         uses: docker/login-action@v3
@@ -83,14 +110,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: Release ${{ github.ref_name }}
-          body: |
-            ## What's Changed
-            
-            ${{ steps.changelog.outputs.changelog }}
-            
-            ## Docker Image
-            
-            ```bash
-            docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
-            ```
+          body_path: ${{ runner.temp }}/paste-release.md
           generate_release_notes: false

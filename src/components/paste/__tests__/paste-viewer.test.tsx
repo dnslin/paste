@@ -3,7 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { PasteViewer } from '../paste-viewer'
 
-vi.mock('@/lib/highlight', () => ({ plainCodeHtml: (code: string) => `<pre>${code}</pre>`, highlightCode: async (code: string) => `<pre>${code}</pre>` }))
+vi.mock('@/lib/highlight', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/highlight')>(),
+  plainCodeHtml: (code: string) => `<pre>${code}</pre>`,
+  highlightCode: async (code: string) => `<pre>${code}</pre>`,
+}))
 const fetchMock = vi.fn()
 const createObjectURL = vi.fn<(blob: Blob) => string>(() => 'blob:paste-original')
 const revokeObjectURL = vi.fn()
@@ -107,6 +111,18 @@ describe('查看内容', () => {
     expect(downloads).toEqual(['paste-abc123.txt'])
     expect(await createObjectURL.mock.calls[0][0].text()).toBe('普通正文')
     await waitFor(() => expect(fetchMock).not.toHaveBeenCalled())
+  })
+
+  it('无限次密码分享在领取成功后才显示正文', async () => {
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ success: true, data: { content: '无限次受保护正文', language: 'plaintext', remainingViews: null } }) })
+    render(<PasteViewer {...props} hasPassword burnCount={null} />)
+    expect(screen.queryByText('无限次受保护正文')).not.toBeInTheDocument()
+    expect(fetchMock).not.toHaveBeenCalled()
+    fireEvent.change(screen.getByLabelText('访问密码'), { target: { value: 'correct' } })
+    fireEvent.click(screen.getByRole('button', { name: '解锁内容' }))
+    expect(await screen.findByText('无限次受保护正文')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '下载原文' })).toBeEnabled()
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith('/api/pastes/abc123/verify', expect.objectContaining({ body: JSON.stringify({ password: 'correct' }) }))
   })
 
   it('领取响应尚未返回时没有正文或下载入口', async () => {

@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
+import { renderToStaticMarkup } from 'react-dom/server';
 import bcrypt from 'bcryptjs';
 import { eq } from 'drizzle-orm';
 import { db } from './database';
@@ -52,6 +53,21 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 
 describe('content claims', () => {
+  it('keeps unlimited password-protected content out of initial HTML and page data until claimed', async () => {
+    const id = seed({ burnCount: null }, 'correct');
+    const page = await PastePage(context(id));
+    expect(JSON.stringify(page)).not.toContain('private content');
+    const html = renderToStaticMarkup(page);
+    expect(html).not.toContain('private content');
+    expect(html).toContain('访问密码');
+    expect((await (await metadata(request(`/api/pastes/${id}`), context(id))).json()).data).not.toHaveProperty('content');
+    expect((await read(request('/verify', { password: 'wrong' }), context(id))).status).toBe(400);
+    const response = await read(request('/verify', { password: 'correct' }), context(id));
+    expect(response.status).toBe(200);
+    expect((await response.json()).data).toMatchObject({ content: 'private content <&>', remainingViews: null });
+    expect(JSON.stringify(await PastePage(context(id)))).not.toContain('private content');
+  });
+
   it('never sends limited plaintext in page GET or metadata and only serves one claim', async () => {
     const id = seed({ burnCount: 1 });
     const page = JSON.stringify(await PastePage(context(id)));

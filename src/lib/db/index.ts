@@ -1,10 +1,10 @@
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { pastes, passwordAttempts, fileShares } from './schema';
+import { pastes, passwordAttempts, fileShares, textStorageUsage, adminSessionRevocations } from './schema';
 import path from 'path';
 import fs from 'fs';
 
-const schema = { pastes, passwordAttempts, fileShares };
+const schema = { pastes, passwordAttempts, fileShares, textStorageUsage, adminSessionRevocations };
 
 const globalForDb = globalThis as unknown as {
   db: ReturnType<typeof createDb> | undefined;

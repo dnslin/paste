@@ -59,12 +59,19 @@ async function removeCandidate(path) {
 }
 
 /** @param {string} directory */
+async function syncDirectory(directory) {
+  const handle = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { await handle.sync(); } finally { await handle.close(); }
+}
+
+/** @param {string} directory */
 async function readSecrets(directory) {
   const handle = await open(join(directory, '.secrets'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     let info = await handle.stat();
     if (!info.isFile() || info.size > 4096) throw new Error('Secrets file must be a single regular file');
     if (info.nlink !== 1) {
+      await syncDirectory(directory);
       for (const candidate of await pendingCandidates(directory)) {
         let pending;
         try { pending = await lstat(candidate); } catch (error) { if (isMissing(error)) continue; throw error; }
@@ -116,8 +123,7 @@ export async function loadOrCreateSecrets(directory) {
     try { await link(temporary, secretsPath); } catch (error) {
       if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
     }
-    const volume = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-    try { await volume.sync(); } finally { await volume.close(); }
+    await syncDirectory(directory);
   } finally {
     await handle.close();
     await removeCandidate(temporary);
